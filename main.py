@@ -5,6 +5,7 @@ from pydantic import BaseModel, Field, ConfigDict
 from sqlalchemy import Column, Integer, String, select
 from sqlalchemy.orm import DeclarativeBase
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine, async_sessionmaker
+import os
 
 DATABASE_URL = "sqlite+aiosqlite:///./livros.db"
 engine = create_async_engine(DATABASE_URL, echo=True)
@@ -18,7 +19,16 @@ AsyncSessionLocal = async_sessionmaker(
     expire_on_commit=False,
 )
 
-r = redis.Redis(host="localhost", port=6379, db=0, decode_responses=True)
+REDIS_HOST = os.getenv("REDIS_HOST", "localhost")
+REDIS_PORT = int(os.getenv("REDIS_PORT", 6379))
+REDIS_DB = int(os.getenv("REDIS_DB", 0))
+
+r = redis.Redis(
+    host=REDIS_HOST,
+    port=REDIS_PORT,
+    db=REDIS_DB,
+    decode_responses=True
+)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -117,3 +127,19 @@ async def buscar_livros(page: int = 1, limit: int = 10, db: AsyncSession = Depen
         "total": len(livros),
         "livros": livros_paginados
     }
+
+
+@app.get("/debug/redis")
+async def debug_redis(db: AsyncSession = Depends(get_db)):
+    livro_redis_debug  = []
+    chaves = [chave async for chave in r.scan_iter("livro:*")]
+
+    if chaves:
+        valores = await r.mget(chaves)
+        if valores: 
+            for item in valores: 
+                dados_convertidos = Livro.model_validate_json(item)
+                livro_redis_debug.append(dados_convertidos)
+
+    return {"Livros encontrados:": livro_redis_debug}
+
