@@ -1,17 +1,21 @@
 from contextlib import asynccontextmanager
 import redis.asyncio as redis
 from fastapi import FastAPI, HTTPException, Depends
-from pydantic import BaseModel, Field, ConfigDict
+from pydantic import BaseModel, Field, ConfigDict, TypeAdapter
 from sqlalchemy import Column, Integer, String, select
 from sqlalchemy.orm import DeclarativeBase
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine, async_sessionmaker
 import os
+import json
+import time
 
 DATABASE_URL = "sqlite+aiosqlite:///./livros.db"
 engine = create_async_engine(DATABASE_URL, echo=True)
 
+
 class Base(DeclarativeBase):
     pass
+
 
 AsyncSessionLocal = async_sessionmaker(
     bind=engine,
@@ -30,6 +34,7 @@ r = redis.Redis(
     decode_responses=True
 )
 
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     async with engine.begin() as conn:
@@ -39,11 +44,12 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(lifespan=lifespan)
 
+
 async def get_db():
     async with AsyncSessionLocal() as session:
         yield session
 
-# Schema de entrada (sem ID, usado no POST)
+
 class LivroCreate(BaseModel):
     titulo: str = Field(min_length=1, max_length=100)
     autor: str = Field(min_length=1, max_length=100)
@@ -51,9 +57,12 @@ class LivroCreate(BaseModel):
     categoria: str = Field(min_length=1, max_length=100)
 
 # Schema de saída e cache (com ID)
+
+
 class Livro(LivroCreate):
     id: int
     model_config = ConfigDict(from_attributes=True)
+
 
 class LivroDB(Base):
     __tablename__ = "livros"
@@ -63,13 +72,20 @@ class LivroDB(Base):
     ano = Column(Integer)
     categoria = Column(String)
 
-async def salvar_livros_redis(livro_id: int, livro: Livro):
-    await r.set(f"livro:{livro_id}", livro.model_dump_json(), ex=300)
 
-async def deletar_livro_redis():
-    chaves = [chave async for chave in r.scan_iter("livro:*")]
-    if chaves:
-        await r.delete(*chaves)
+async def salvar_livros_redis(lista_livros):
+    livros_dicionarios = [livro.model_dump()
+                          for livro in lista_livros]  # Converte em dicionários
+
+    livros_json = json.dumps(livros_dicionarios)  # Converte em String
+
+    await r.set("livros", livros_json, ex=300)
+
+
+async def deletar_livros_redis(chaves):
+    
+    await r.delete(chaves)
+
 
 @app.post("/adicionar_livros/")
 async def adicionar_livro(livro: LivroCreate, db: AsyncSession = Depends(get_db)):
@@ -91,30 +107,43 @@ async def adicionar_livro(livro: LivroCreate, db: AsyncSession = Depends(get_db)
     await db.commit()
     await db.refresh(novo_livro)
 
-    await deletar_livro_redis()
+    await deletar_livros_redis("livros")
 
     return {"message": "Livro cadastrado com sucesso"}
 
+
 @app.get("/livros")
 async def buscar_livros(page: int = 1, limit: int = 10, db: AsyncSession = Depends(get_db)):
-    livros: list[Livro] = []
-    chaves = [chave async for chave in r.scan_iter("livro:*")]
+    livros = []
+    inicio = time.perf_counter()
+    valores = await r.get("livros")
+    if valores:
+        origem = "Redis"
+        dados = json.loads(valores)  # Converte em dicionário
+        for l in dados:
+            livros_pydantic = Livro.model_validate(l)
+            livros.append(livros_pydantic)
+        fim = time.perf_counter()
 
-    if chaves:
-        valores = await r.mget(chaves)
-        for item in valores:
-            if item:
-                livros.append(Livro.model_validate_json(item))
+    # Caso não tenha nada no redis
     else:
+        origem = "DB"
         query = select(LivroDB)
         busca = await db.execute(query)
-        resultado = busca.scalars().all()
+        livros_db = busca.scalars().all()
 
-        for l in resultado:
+        for l in livros_db:
             livro_pydantic = Livro.model_validate(l)
             livros.append(livro_pydantic)
-            await salvar_livros_redis(livro_pydantic.id, livro_pydantic)
+        fim = time.perf_counter()
+        
+        await salvar_livros_redis(livros)
+        
 
+    if not livros:
+        return {"message": "nenhum livro encontrado"}
+
+    duracao = (fim - inicio) * 1000 
     livros.sort(key=lambda x: x.id)
 
     inicio = (page - 1) * limit
@@ -124,22 +153,44 @@ async def buscar_livros(page: int = 1, limit: int = 10, db: AsyncSession = Depen
     return {
         "page": page,
         "limit": limit,
+        "origem": origem,
+        "tempo de busca": f"{duracao:.2f} MS",
         "total": len(livros),
         "livros": livros_paginados
     }
 
 
 @app.get("/debug/redis")
-async def debug_redis(db: AsyncSession = Depends(get_db)):
-    livro_redis_debug  = []
-    chaves = [chave async for chave in r.scan_iter("livro:*")]
+async def debug_redis():
+    valores = await r.get("livros")
 
-    if chaves:
-        valores = await r.mget(chaves)
-        if valores: 
-            for item in valores: 
-                dados_convertidos = Livro.model_validate_json(item)
-                livro_redis_debug.append(dados_convertidos)
+    if valores:
+        dicts = json.loads(valores)
+        livros = [Livro.model_validate(item) for item in dicts]
 
-    return {"Livros encontrados:": livro_redis_debug}
+    if not valores:
+        raise HTTPException(
+            status_code=400, detail="nenhum livro encontrado no redis")
+    return {
+        "total_livros_redis": len(livros),
+        "Livros": livros
+
+    }
+
+@app.delete("/deletar_livro/{id_livro}")
+async def deletar_livro(id_livro: int, db: AsyncSession = Depends(get_db)):
+    query = select(LivroDB).where(LivroDB.id == id_livro)
+    busca = await db.execute(query)
+    resultado = busca.scalars().first()
+
+    
+    if not resultado:
+        raise HTTPException(status_code = 404, detail = "Livro não encontrado")
+
+    await db.delete(resultado) 
+    await db.commit()
+    await deletar_livros_redis("livros")
+
+    return {"message": "Livro deletado com sucesso"}
+
 
